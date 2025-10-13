@@ -36,7 +36,7 @@ class HuggingFaceEmbeddingClient:
         self.max_retries = int(os.environ.get("EMBEDDING_MAX_RETRIES", max_retries or 5))
         self.backoff_seconds = float(os.environ.get("EMBEDDING_RETRY_BACKOFF", backoff_seconds or 3.0))
         # Timeout configurável para operações de embedding
-        self.embedding_timeout = int(os.environ.get("EMBEDDING_TIMEOUT", 120))
+        self.embedding_timeout = int(os.environ.get("EMBEDDING_TIMEOUT", 360))
         
     def connect(self, timeout: int = 30):
         """Conecta ao cliente da API do Hugging Face com timeout configurável"""

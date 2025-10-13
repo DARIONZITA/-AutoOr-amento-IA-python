@@ -31,6 +31,7 @@ try:
     from query_builder import gerar_estrutura_de_queries
     from cotacao_manager import CotacaoManager
     from decomposer import SolutionDecomposer
+    from hf_keepalive import start_keepalive, get_keepalive, stop_keepalive
 except ImportError:
     try:
         from .config import load_env
@@ -44,6 +45,7 @@ except ImportError:
         from .query_builder import gerar_estrutura_de_queries
         from .cotacao_manager import CotacaoManager
         from .decomposer import SolutionDecomposer
+        from .hf_keepalive import start_keepalive, get_keepalive, stop_keepalive
     except ImportError as e:
         print(f"⚠️ Erro crítico ao importar módulos: {e}")
         raise
@@ -878,13 +880,18 @@ def health_check():
         supabase_status = supabase_manager is not None and supabase_manager.is_available()
         decomposer_status = decomposer is not None
         
+        # Status do keep-alive
+        keepalive = get_keepalive()
+        keepalive_status = keepalive.get_status() if keepalive else None
+        
         return jsonify({
             "status": "healthy",
             "timestamp": datetime.now().isoformat(),
             "services": {
                 "weaviate": weaviate_status,
                 "supabase": supabase_status,
-                "decomposer": decomposer_status
+                "decomposer": decomposer_status,
+                "hf_keepalive": keepalive_status
             }
         }), 200
     except Exception as e:
@@ -893,6 +900,46 @@ def health_check():
             "status": "unhealthy",
             "error": str(e),
             "timestamp": datetime.now().isoformat()
+        }), 500
+
+@app.route('/keepalive/status', methods=["GET"])
+def keepalive_status():
+    """Endpoint para verificar status do keep-alive"""
+    try:
+        keepalive = get_keepalive()
+        if not keepalive:
+            return jsonify({
+                "error": "Keep-alive não inicializado"
+            }), 404
+        
+        return jsonify(keepalive.get_status()), 200
+    except Exception as e:
+        logger.error(f"Keep-alive status error: {e}")
+        return jsonify({
+            "error": str(e)
+        }), 500
+
+@app.route('/keepalive/ping', methods=["POST"])
+def keepalive_force_ping():
+    """Endpoint para forçar um ping imediato"""
+    try:
+        keepalive = get_keepalive()
+        if not keepalive:
+            return jsonify({
+                "error": "Keep-alive não inicializado"
+            }), 404
+        
+        success = keepalive.force_ping()
+        
+        return jsonify({
+            "success": success,
+            "message": "Ping executado com sucesso" if success else "Ping falhou",
+            "status": keepalive.get_status()
+        }), 200 if success else 500
+    except Exception as e:
+        logger.error(f"Keep-alive force ping error: {e}")
+        return jsonify({
+            "error": str(e)
         }), 500
 
 @app.route('/', methods=["GET", "HEAD"])
@@ -904,13 +951,18 @@ def root_health_check():
         supabase_status = supabase_manager is not None and supabase_manager.is_available()
         decomposer_status = decomposer is not None
         
+        # Status do keep-alive
+        keepalive = get_keepalive()
+        keepalive_status = keepalive.get_status() if keepalive else None
+        
         return jsonify({
             "status": "healthy",
             "timestamp": datetime.now().isoformat(),
             "services": {
                 "weaviate": weaviate_status,
                 "supabase": supabase_status,
-                "decomposer": decomposer_status
+                "decomposer": decomposer_status,
+                "hf_keepalive": keepalive_status
             }
         }), 200
     except Exception as e:
@@ -1168,6 +1220,19 @@ def initialize_services():
         decomposer = SolutionDecomposer(api_key)
         logger.info("✅ Decomposer (GROQ) inicializado")
         
+        # Inicializar e iniciar Keep-Alive para Hugging Face Space
+        try:
+            if weaviate_manager and weaviate_manager.embedding_client:
+                start_keepalive(
+                    embedding_client=weaviate_manager.embedding_client,
+                    interval_hours=12  # Ping a cada 12 horas (2x por dia)
+                )
+                logger.info("✅ Keep-Alive do Hugging Face Space iniciado")
+            else:
+                logger.warning("⚠️ Keep-Alive não iniciado: embedding_client não disponível")
+        except Exception as ka_err:
+            logger.warning(f"⚠️ Falha ao iniciar Keep-Alive (não crítico): {ka_err}")
+        
         logger.info("🎉 Todos os serviços inicializados com sucesso!")
         
     except Exception as e:
@@ -1198,6 +1263,19 @@ if __name__ == '__main__':
         logger.error(f"❌ Erro ao iniciar servidor: {e}")
     finally:
         # Cleanup
+        logger.info("🧹 Liberando recursos...")
+        
+        # Parar keep-alive
+        try:
+            stop_keepalive()
+        except Exception as e:
+            logger.warning(f"⚠️ Erro ao parar keep-alive: {e}")
+        
+        # Fechar Weaviate
         if weaviate_manager:
-            weaviate_manager.close()
-        logger.info("🧹 Recursos liberados")
+            try:
+                weaviate_manager.close()
+            except Exception as e:
+                logger.warning(f"⚠️ Erro ao fechar Weaviate: {e}")
+        
+        logger.info("✅ Recursos liberados")
