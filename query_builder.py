@@ -85,10 +85,18 @@ def gerar_queries_itens(brief: Dict[str, Any]) -> List[Dict[str, Any]]:
         quantidade = int(item.get("quantidade", 1) or 1)
         orcamento_estimado = float(item.get("orcamento_estimado", 0) or 0)
         preferencia = str(item.get("preferencia", "")).strip().lower()
-        rigor = int(item.get("rigor", 0) or 0)
+        rigor_original = int(item.get("rigor", 0) or 0)
         peso = _prioridade_para_peso(prioridade)
 
         termos_especificos = _flatten_specs_to_terms(item.get("especificacoes_minimas"))
+        
+        # AJUSTE CRÍTICO: Se não há especificações técnicas estruturadas, 
+        # não podemos exigir rigor alto (a LLM não terá critérios para validar).
+        # Limitar rigor a 2 (match por nome/modelo) quando specs estão vazias.
+        if not termos_especificos and rigor_original > 2:
+            rigor = 2
+        else:
+            rigor = rigor_original
 
         # Construir query semântica sem "ou" desnecessário
         partes_query = [nome] + tags + [justificativa]
