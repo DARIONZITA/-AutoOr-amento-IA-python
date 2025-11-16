@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 import traceback
 import logging
 import hashlib
+import numpy as np
 
 # Configurar o path para imports locais (sem dependência da API principal)
 current_dir = os.path.dirname(os.path.abspath(__file__))
@@ -1184,6 +1185,175 @@ def sync_status():
             "error": "Sync status error",
             "details": str(e),
             "timestamp": datetime.now().isoformat()
+        }), 500
+
+@app.route('/rerank', methods=['POST'])
+def rerank_produtos():
+    """
+    Endpoint de re-ranking semântico usando similaridade de cosseno.
+    
+    Recebe:
+        - query: string (ex: "computador de escritório")
+        - produtos: lista de objetos ProdutoPadrao (até 15 produtos)
+    
+    Retorna:
+        - Top 5 produtos ordenados por similaridade semântica (formato ProdutoPadrao)
+    
+    Algoritmo:
+        1. Gera vetor do query usando BERTimbau (HuggingFace)
+        2. Para cada produto, gera vetor de (nome + descrição)
+        3. Calcula similaridade de cosseno entre vetor_query e vetor_produto
+        4. Ordena por similaridade (maior → menor)
+        5. Retorna Top 5
+    """
+    try:
+        # Validar payload
+        if not request.json:
+            return jsonify({
+                "error": "Payload JSON ausente",
+                "status": "error"
+            }), 400
+        
+        query = request.json.get('query', '').strip()
+        produtos = request.json.get('produtos', [])
+        
+        if not query:
+            return jsonify({
+                "error": "Campo 'query' é obrigatório e não pode ser vazio",
+                "status": "error"
+            }), 400
+        
+        if not isinstance(produtos, list):
+            return jsonify({
+                "error": "Campo 'produtos' deve ser uma lista",
+                "status": "error"
+            }), 400
+        
+        if len(produtos) == 0:
+            return jsonify({
+                "produtos": [],
+                "total": 0,
+                "query": query,
+                "message": "Nenhum produto fornecido para re-ranking"
+            }), 200
+        
+        if len(produtos) > 50:
+            return jsonify({
+                "error": "Máximo de 50 produtos permitidos para re-ranking",
+                "status": "error"
+            }), 400
+        
+        # Verificar se o embedding client está disponível
+        if not weaviate_manager or not weaviate_manager.embedding_client:
+            return jsonify({
+                "error": "Serviço de embedding não disponível",
+                "status": "error"
+            }), 503
+        
+        logger.info(f"🔄 Re-ranking iniciado: query='{query}', {len(produtos)} produtos")
+        
+        # Passo 1: Gerar vetor do query (usar BERTimbau para português)
+        try:
+            vetor_query = weaviate_manager.embedding_client.encode(query, model_choice="bertimbau")
+            vetor_query = np.array(vetor_query)
+        except Exception as e:
+            logger.error(f"Erro ao gerar vetor do query: {e}")
+            return jsonify({
+                "error": "Falha ao gerar embedding do query",
+                "details": str(e),
+                "status": "error"
+            }), 500
+        
+        # Passo 2: Calcular similaridade para cada produto
+        resultados = []
+        
+        for idx, produto in enumerate(produtos):
+            try:
+                # Validar estrutura básica do produto
+                if not isinstance(produto, dict):
+                    logger.warning(f"⚠️ Produto {idx} não é um dicionário, pulando...")
+                    continue
+                
+                nome = produto.get('nome', '')
+                descricao = produto.get('descricao', '') or ''
+                
+                if not nome:
+                    logger.warning(f"⚠️ Produto {idx} sem nome, pulando...")
+                    continue
+                
+                # Combinar nome + descrição para gerar vetor mais rico
+                texto_produto = f"{nome}. {descricao}".strip()
+                
+                # Gerar vetor do produto
+                try:
+                    vetor_produto = weaviate_manager.embedding_client.encode(texto_produto, model_choice="bertimbau")
+                    vetor_produto = np.array(vetor_produto)
+                except Exception as e:
+                    logger.warning(f"⚠️ Erro ao gerar vetor para produto '{nome}': {e}")
+                    continue
+                
+                # Calcular similaridade de cosseno: cos(θ) = (A·B) / (||A|| ||B||)
+                dot_product = np.dot(vetor_query, vetor_produto)
+                norm_query = np.linalg.norm(vetor_query)
+                norm_produto = np.linalg.norm(vetor_produto)
+                
+                # Evitar divisão por zero
+                if norm_query == 0 or norm_produto == 0:
+                    similaridade = 0.0
+                else:
+                    similaridade = dot_product / (norm_query * norm_produto)
+                
+                # Garantir que similaridade está no intervalo [-1, 1] (cosseno válido)
+                similaridade = float(np.clip(similaridade, -1.0, 1.0))
+                
+                # Armazenar produto com sua similaridade
+                resultados.append({
+                    "produto": produto,
+                    "similaridade": similaridade,
+                    "texto_analisado": texto_produto[:100] + "..." if len(texto_produto) > 100 else texto_produto
+                })
+                
+            except Exception as e:
+                logger.warning(f"⚠️ Erro ao processar produto {idx}: {e}")
+                continue
+        
+        # Passo 3: Ordenar por similaridade (maior → menor)
+        resultados.sort(key=lambda x: x['similaridade'], reverse=True)
+        
+        # Passo 4: Retornar Top 5 (ou menos se houver menos produtos)
+        top_n = 5
+        top_produtos = [r['produto'] for r in resultados[:top_n]]
+        
+        logger.info(f"✅ Re-ranking completo: {len(top_produtos)} produtos retornados (de {len(resultados)} válidos)")
+        
+        # Incluir informações de debug (opcional, útil para análise)
+        debug_info = {
+            "top_similaridades": [
+                {
+                    "nome": r['produto'].get('nome', 'N/A'),
+                    "similaridade": round(r['similaridade'], 4),
+                    "fornecedor": r['produto'].get('fornecedor', 'N/A')
+                }
+                for r in resultados[:top_n]
+            ]
+        }
+        
+        return jsonify({
+            "produtos": top_produtos,
+            "total": len(top_produtos),
+            "total_analisados": len(resultados),
+            "query": query,
+            "debug": debug_info,
+            "timestamp": datetime.now().isoformat()
+        }), 200
+        
+    except Exception as e:
+        logger.error(f"❌ Erro no re-ranking: {e}")
+        logger.error(traceback.format_exc())
+        return jsonify({
+            "error": "Erro interno no re-ranking",
+            "details": str(e),
+            "status": "error"
         }), 500
 
 def initialize_services():

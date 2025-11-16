@@ -7,6 +7,7 @@ import sys
 import os
 import numpy as np
 import time
+import threading
 
 # Importar configurações usando try/except para robustez
 try:
@@ -30,6 +31,8 @@ class HuggingFaceEmbeddingClient:
 
     def __init__(self, space_name: str | None = None, max_retries: int | None = None, backoff_seconds: float | None = None):
         self.client = None
+        # Lock reentrante para garantir acesso exclusivo ao cliente gradio (não é thread-safe)
+        self._lock = threading.RLock()
         # Permite configurar o Space via variável de ambiente HUGGINGFACE_SPACE
         self.space_name = space_name or os.environ.get("HUGGINGFACE_SPACE", "dnzita/smartquote")
         # Configura tentativas e backoff via env se disponível
@@ -41,17 +44,18 @@ class HuggingFaceEmbeddingClient:
     def connect(self, timeout: int = 30):
         """Conecta ao cliente da API do Hugging Face com timeout configurável"""
         try:
-            print(f"Conectando à API do Hugging Face... (space: {self.space_name})")
-            hf_token = os.environ.get("HUGGINGFACE_TOKEN")
-            
-            # Criar cliente sem parâmetros httpx customizados inicialmente
-            # O gradio_client gerencia seus próprios timeouts internamente
-            if hf_token:
-                self.client = Client(self.space_name, hf_token=hf_token)
-            else:
-                self.client = Client(self.space_name)
-            
-            print("✅ Conectado à API do Hugging Face")
+            with self._lock:
+                print(f"Conectando à API do Hugging Face... (space: {self.space_name})")
+                hf_token = os.environ.get("HUGGINGFACE_TOKEN")
+                
+                # Criar cliente sem parâmetros httpx customizados inicialmente
+                # O gradio_client gerencia seus próprios timeouts internamente
+                if hf_token:
+                    self.client = Client(self.space_name, hf_token=hf_token)
+                else:
+                    self.client = Client(self.space_name)
+                
+                print("✅ Conectado à API do Hugging Face")
         except Exception as e:
             print(f"❌ Erro ao conectar à API do Hugging Face: {e}")
             raise
@@ -67,21 +71,21 @@ class HuggingFaceEmbeddingClient:
         Returns:
             Lista de floats representando o embedding
         """
-        if not self.client:
-            print("🔄 Conectando ao cliente de embeddings (inicialização lazy)...")
-            self.connect()
-            
         last_exc: Exception | None = None
         for attempt in range(1, self.max_retries + 1):
             start_time = time.time()  # Definir antes do try para estar disponível no except
             try:
                 print(f"🔍 Tentando gerar embedding (tentativa {attempt}/{self.max_retries}, timeout={self.embedding_timeout}s)...")
-                
-                result = self.client.predict(
-                    texts=text,
-                    model_choice=model_choice,
-                    api_name="/predict"
-                )
+                # Acesso exclusivo ao cliente gradio: não é thread-safe
+                with self._lock:
+                    if not self.client:
+                        print("🔄 Conectando ao cliente de embeddings (inicialização lazy)...")
+                        self.connect()
+                    result = self.client.predict(
+                        texts=text,
+                        model_choice=model_choice,
+                        api_name="/predict"
+                    )
                 
                 elapsed = time.time() - start_time
                 print(f"✅ Embedding gerado com sucesso em {elapsed:.2f}s")
@@ -117,7 +121,8 @@ class HuggingFaceEmbeddingClient:
                     # Recria o cliente e espera com backoff exponencial
                     print(f"🔄 Reconectando ao HuggingFace Space {self.space_name}...")
                     try:
-                        self.client = None  # Força reconexão completa
+                        with self._lock:
+                            self.client = None  # Força reconexão completa
                         self.connect()
                     except Exception as conn_err:
                         print(f"⚠️ Falha ao reconectar: {conn_err}")

@@ -50,8 +50,10 @@ def _llm_escolher_indice(query: str, filtros: dict | None, custo_beneficio: dict
             "preço": c.get("preco"),
             "estoque": c.get("estoque"),
         })
-
     # --- PROMPT REFINADO PARA SAÍDA JSON ---
+    #cache
+    #DNS
+    # formulas n*F/vs e F/Dmm e etc
     # A mudança principal é instruir a LLM a usar JSON.
     prompt_sistema = (
     "Você é um Analista de Soluções de T.I. sénior, agindo como o módulo de decisão final do sistema SmartQuote. A sua análise deve ser lógica, objetiva e implacável na aplicação das regras.\n"
@@ -214,6 +216,7 @@ def _llm_escolher_indice(query: str, filtros: dict | None, custo_beneficio: dict
 
 
 def construir_filtro(filtros: dict = None):
+
     """Constrói filtros do Weaviate v4 (apenas estruturais, texto é tratado pela busca híbrida)."""
     if not filtros:
         return None
